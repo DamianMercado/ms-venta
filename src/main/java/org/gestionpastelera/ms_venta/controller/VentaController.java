@@ -28,7 +28,7 @@ public class VentaController {
 
     @GetMapping
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO')")
-        public ResponseEntity<List<VentaResponse>> listarVentas(
+    public ResponseEntity<List<VentaResponse>> listarVentas(
             @RequestParam(required = false) EstadoVenta estado
     ) {
         return ResponseEntity.ok(ventaService.listarVentas(estado));
@@ -36,19 +36,19 @@ public class VentaController {
 
     @GetMapping("/{id}")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO')")
-        public ResponseEntity<VentaResponse> obtenerPorId(@PathVariable Long id) {
+    public ResponseEntity<VentaResponse> obtenerPorId(@PathVariable Long id) {
         return ResponseEntity.ok(ventaService.obtenerVentaPorId(id));
     }
 
     @GetMapping("/cliente/{rut}")
-    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO') or #rut == authentication.name")
-        public ResponseEntity<List<VentaResponse>> obtenerPorCliente(@PathVariable String rut) {
+    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO') or #rut.equalsIgnoreCase(authentication.name)")
+    public ResponseEntity<List<VentaResponse>> obtenerPorCliente(@PathVariable String rut) {
         return ResponseEntity.ok(ventaService.obtenerVentasPorCliente(rut));
     }
 
     @PostMapping
-    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO')")
-        public ResponseEntity<VentaResponse> crearVenta(
+    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR')")
+    public ResponseEntity<VentaResponse> crearVenta(
             @Valid @RequestBody VentaRequest request,
             Authentication authentication
     ) {
@@ -58,8 +58,8 @@ public class VentaController {
     }
 
     @PatchMapping("/{id}/estado")
-    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','VENDEDOR','CAJERO')")
-        public ResponseEntity<VentaResponse> actualizarEstado(
+    @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR','CAJERO')")
+    public ResponseEntity<VentaResponse> actualizarEstado(
             @PathVariable Long id,
             @Valid @RequestBody ActualizarEstadoVentaRequest request
     ) {
@@ -68,13 +68,13 @@ public class VentaController {
 
     @PatchMapping("/{id}/anular")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR')")
-        public ResponseEntity<VentaResponse> anularVenta(@PathVariable Long id) {
+    public ResponseEntity<VentaResponse> anularVenta(@PathVariable Long id) {
         return ResponseEntity.ok(ventaService.anularVenta(id));
     }
 
     @GetMapping("/estadisticas/diarias")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR')")
-        public ResponseEntity<ResumenVentasResponse> obtenerEstadisticasDiarias(
+    public ResponseEntity<ResumenVentasResponse> obtenerEstadisticasDiarias(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate fecha
     ) {
         return ResponseEntity.ok(ventaService.obtenerEstadisticasDiarias(fecha));
@@ -82,7 +82,7 @@ public class VentaController {
 
     @GetMapping("/estadisticas/mensuales")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR')")
-        public ResponseEntity<ResumenVentasResponse> obtenerEstadisticasMensuales(
+    public ResponseEntity<ResumenVentasResponse> obtenerEstadisticasMensuales(
             @RequestParam(required = false) Integer anio,
             @RequestParam(required = false) Integer mes
     ) {
@@ -91,7 +91,7 @@ public class VentaController {
 
     @GetMapping("/estadisticas/ranking")
     @PreAuthorize("hasAnyRole('ADMIN','VENDEDOR_SUPERVISOR')")
-        public ResponseEntity<List<RankingPastelResponse>> obtenerRanking(
+    public ResponseEntity<List<RankingPastelResponse>> obtenerRanking(
             @RequestParam(defaultValue = "10") Integer limite,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate desde,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate hasta

@@ -1,14 +1,13 @@
 package org.gestionpastelera.ms_venta.service;
 
-import org.springframework.http.HttpStatus;
-import org.springframework.web.server.ResponseStatusException;
-
 import feign.FeignException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.gestionpastelera.ms_venta.client.CatalogoClient;
 import org.gestionpastelera.ms_venta.client.InventarioClient;
 import org.gestionpastelera.ms_venta.client.dto.ItemStockClientRequest;
 import org.gestionpastelera.ms_venta.client.dto.MovimientoStockBulkClientRequest;
+import org.gestionpastelera.ms_venta.client.dto.PastelClientResponse;
 import org.gestionpastelera.ms_venta.dto.request.ActualizarEstadoVentaRequest;
 import org.gestionpastelera.ms_venta.dto.request.DetalleVentaRequest;
 import org.gestionpastelera.ms_venta.dto.request.VentaRequest;
@@ -21,14 +20,16 @@ import org.gestionpastelera.ms_venta.model.DetalleVenta;
 import org.gestionpastelera.ms_venta.model.Venta;
 import org.gestionpastelera.ms_venta.repository.VentaRepository;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.YearMonth;
 import java.util.*;
 import java.util.regex.Matcher;
@@ -42,6 +43,8 @@ public class VentaService {
     private final VentaRepository ventaRepository;
     private final VentaMapper ventaMapper;
     private final InventarioClient inventarioClient;
+    private final CatalogoClient catalogoClient;
+    private final TransactionTemplate transactionTemplate;
 
     private static final Pattern MESSAGE_PATTERN = Pattern.compile("\"message\"\\s*:\\s*\"([^\"]*)\"");
 
@@ -69,17 +72,41 @@ public class VentaService {
         return ventaMapper.toResponseList(ventas);
     }
 
-    @Transactional
     public VentaResponse crearVenta(VentaRequest request, String vendedorRut) {
-        // 1. Agrupar cantidades solicitadas por código para validación y descuento
-        Map<String, Integer> cantidadesPorCodigo = new HashMap<>();
+        // Consolidar cantidades por código
+        Map<String, Integer> cantidadesPorCodigo = new LinkedHashMap<>();
         for (DetalleVentaRequest item : request.getItems()) {
             cantidadesPorCodigo.merge(item.getCodigoPastel().trim(), item.getCantidad(), Integer::sum);
         }
 
+        // Validar productos en ms-catalogo
+        Map<String, PastelClientResponse> pastelesPorCodigo = new LinkedHashMap<>();
+        for (String codigo : cantidadesPorCodigo.keySet()) {
+            PastelClientResponse pastel;
+            try {
+                pastel = catalogoClient.obtenerPorCodigo(codigo);
+            } catch (FeignException e) {
+                if (e.status() == 404) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                            "El producto con código '" + codigo + "' no existe en el catálogo");
+                }
+                throw translateFeignException(e, "consultar catálogo para producto '" + codigo + "'");
+            }
+
+            if (pastel == null) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                        "El producto con código '" + codigo + "' no existe en el catálogo");
+            }
+            if (Boolean.FALSE.equals(pastel.getActivo())) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                        "El producto '" + codigo + "' no se encuentra activo para la venta");
+            }
+            pastelesPorCodigo.put(codigo, pastel);
+        }
+
         List<String> codigos = new ArrayList<>(cantidadesPorCodigo.keySet());
 
-        // Consultar stock disponible en ms-inventario
+        // Consultar stock en ms-inventario
         Map<String, Integer> stockMap;
         try {
             stockMap = inventarioClient.consultarStockBulk(codigos);
@@ -100,62 +127,71 @@ public class VentaService {
             }
         }
 
-        // 2. Calcular subtotales y total general
+        // Construir detalles y calcular total
         BigDecimal totalVenta = BigDecimal.ZERO;
         List<DetalleVenta> detalles = new ArrayList<>();
 
-        for (DetalleVentaRequest item : request.getItems()) {
-            BigDecimal subtotal = item.getPrecioUnitario().multiply(BigDecimal.valueOf(item.getCantidad()));
+        for (Map.Entry<String, Integer> entry : cantidadesPorCodigo.entrySet()) {
+            String codigo = entry.getKey();
+            Integer cantidad = entry.getValue();
+            PastelClientResponse pastel = pastelesPorCodigo.get(codigo);
+
+            BigDecimal precioOficial = pastel.getPrecioVenta();
+            BigDecimal subtotal = precioOficial.multiply(BigDecimal.valueOf(cantidad));
             totalVenta = totalVenta.add(subtotal);
 
             DetalleVenta detalle = DetalleVenta.builder()
-                    .codigoPastel(item.getCodigoPastel().trim())
-                    .nombrePastel(item.getNombrePastel().trim())
-                    .cantidad(item.getCantidad())
-                    .precioUnitario(item.getPrecioUnitario())
+                    .codigoPastel(codigo)
+                    .nombrePastel(pastel.getNombre())
+                    .cantidad(cantidad)
+                    .precioUnitario(precioOficial)
                     .subtotal(subtotal)
                     .build();
             detalles.add(detalle);
         }
 
-        Venta venta = Venta.builder()
-                .fechaVenta(LocalDateTime.now())
-                .clienteRut(request.getClienteRut().trim())
-                .clienteNombre(request.getClienteNombre().trim())
-                .vendedorRut(vendedorRut)
-                .totalVenta(totalVenta)
-                .estadoVenta(EstadoVenta.PENDIENTE_PAGO)
-                .notas(request.getNotas() != null ? request.getNotas().trim() : null)
-                .build();
+        final BigDecimal totalCalculado = totalVenta;
 
-        for (DetalleVenta det : detalles) {
-            venta.addDetalle(det);
-        }
+        // Guardar venta y descontar stock
+        return transactionTemplate.execute(status -> {
+            Venta venta = Venta.builder()
+                    .fechaVenta(LocalDateTime.now())
+                    .clienteRut(request.getClienteRut().trim())
+                    .clienteNombre(request.getClienteNombre().trim())
+                    .vendedorRut(vendedorRut)
+                    .totalVenta(totalCalculado)
+                    .estadoVenta(EstadoVenta.PENDIENTE_PAGO)
+                    .notas(request.getNotas() != null ? request.getNotas().trim() : null)
+                    .build();
 
-        Venta ventaGuardada = ventaRepository.save(venta);
+            for (DetalleVenta det : detalles) {
+                venta.addDetalle(det);
+            }
 
-        // 3. Descontar stock en ms-inventario (si falla, la transacción hace rollback de la venta guardada)
-        List<ItemStockClientRequest> itemsParaDescontar = new ArrayList<>();
-        for (Map.Entry<String, Integer> entry : cantidadesPorCodigo.entrySet()) {
-            itemsParaDescontar.add(ItemStockClientRequest.builder()
-                    .codigoPastel(entry.getKey())
-                    .cantidad(entry.getValue())
-                    .build());
-        }
+            Venta ventaGuardada = ventaRepository.save(venta);
 
-        MovimientoStockBulkClientRequest movimientoReq = MovimientoStockBulkClientRequest.builder()
-                .motivo("VENTA #" + ventaGuardada.getId())
-                .items(itemsParaDescontar)
-                .build();
+            List<ItemStockClientRequest> itemsParaDescontar = new ArrayList<>();
+            for (Map.Entry<String, Integer> entry : cantidadesPorCodigo.entrySet()) {
+                itemsParaDescontar.add(ItemStockClientRequest.builder()
+                        .codigoPastel(entry.getKey())
+                        .cantidad(entry.getValue())
+                        .build());
+            }
 
-        try {
-            inventarioClient.descontarStockBulk(movimientoReq);
-        } catch (FeignException e) {
-            throw translateFeignException(e, "descontar stock");
-        }
+            MovimientoStockBulkClientRequest movimientoReq = MovimientoStockBulkClientRequest.builder()
+                    .motivo("VENTA #" + ventaGuardada.getId())
+                    .items(itemsParaDescontar)
+                    .build();
 
-        log.info("Venta #{} registrada exitosamente por vendedor {}", ventaGuardada.getId(), vendedorRut);
-        return ventaMapper.toResponse(ventaGuardada);
+            try {
+                inventarioClient.descontarStockBulk(movimientoReq);
+            } catch (FeignException e) {
+                throw translateFeignException(e, "descontar stock");
+            }
+
+            log.info("Venta #{} registrada exitosamente por vendedor {}", ventaGuardada.getId(), vendedorRut);
+            return ventaMapper.toResponse(ventaGuardada);
+        });
     }
 
     @Transactional
@@ -166,7 +202,7 @@ public class VentaService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "No se permite anular la venta mediante este endpoint. Use PATCH /api/v1/ventas/{id}/anular");
         }
 
-        Venta venta = ventaRepository.findById(id)
+        Venta venta = ventaRepository.findByIdConLock(id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No se encontró la venta con ID: " + id));
 
         if (venta.getEstadoVenta() == nuevoEstado) {
@@ -177,7 +213,6 @@ public class VentaService {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "No se puede modificar una venta que ya se encuentra ANULADA");
         }
 
-        // Transiciones válidas: PENDIENTE_PAGO -> PAGADA o PAGADA -> PENDIENTE_PAGO (por reversión)
         venta.setEstadoVenta(nuevoEstado);
         Venta ventaActualizada = ventaRepository.save(venta);
         log.info("Venta #{} cambió a estado {}", id, nuevoEstado);
@@ -187,7 +222,7 @@ public class VentaService {
 
     @Transactional
     public VentaResponse anularVenta(Long id) {
-        Venta venta = ventaRepository.findById(id)
+        Venta venta = ventaRepository.findByIdConLock(id)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No se encontró la venta con ID: " + id));
 
         if (venta.getEstadoVenta() != EstadoVenta.PENDIENTE_PAGO) {
@@ -198,7 +233,7 @@ public class VentaService {
         }
 
         // Reintegrar stock en ms-inventario
-        Map<String, Integer> cantidadesPorCodigo = new HashMap<>();
+        Map<String, Integer> cantidadesPorCodigo = new LinkedHashMap<>();
         for (DetalleVenta det : venta.getDetalles()) {
             cantidadesPorCodigo.merge(det.getCodigoPastel(), det.getCantidad(), Integer::sum);
         }
@@ -240,9 +275,15 @@ public class VentaService {
 
     @Transactional(readOnly = true)
     public ResumenVentasResponse obtenerEstadisticasMensuales(Integer anio, Integer mes) {
+        if (mes != null && (mes < 1 || mes > 12)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El mes debe estar entre 1 y 12");
+        }
+
         YearMonth ym;
-        if (anio != null && mes != null) {
-            ym = YearMonth.of(anio, mes);
+        if (anio != null || mes != null) {
+            int y = anio != null ? anio : LocalDate.now().getYear();
+            int m = mes != null ? mes : LocalDate.now().getMonthValue();
+            ym = YearMonth.of(y, m);
         } else {
             ym = YearMonth.now();
         }
@@ -257,10 +298,10 @@ public class VentaService {
     public List<RankingPastelResponse> obtenerRankingPasteles(Integer limite, LocalDate desde, LocalDate hasta) {
         int limit = (limite != null && limite > 0) ? limite : 10;
         LocalDateTime fechaDesde = desde != null ? desde.atStartOfDay() : null;
-        LocalDateTime fechaHasta = hasta != null ? hasta.atTime(LocalTime.MAX) : null;
+        LocalDateTime fechaHasta = hasta != null ? hasta.plusDays(1).atStartOfDay() : null;
 
         List<Object[]> resultados = ventaRepository.obtenerRankingPasteles(
-                EstadoVenta.ANULADA,
+                EstadoVenta.PAGADA,
                 fechaDesde,
                 fechaHasta,
                 PageRequest.of(0, limit)
@@ -285,7 +326,7 @@ public class VentaService {
     }
 
     private ResumenVentasResponse calcularResumenPeriodo(String periodo, LocalDateTime inicio, LocalDateTime fin) {
-        List<Object[]> stats = ventaRepository.obtenerEstadisticasPeriodo(EstadoVenta.ANULADA, inicio, fin);
+        List<Object[]> stats = ventaRepository.obtenerEstadisticasPeriodo(EstadoVenta.PAGADA, inicio, fin);
         long cantidadVentas = 0L;
         BigDecimal totalVendido = BigDecimal.ZERO;
 
@@ -312,7 +353,7 @@ public class VentaService {
     private RuntimeException translateFeignException(FeignException e, String operacion) {
         int status = e.status();
         if (status == 404) {
-            return new ResponseStatusException(HttpStatus.NOT_FOUND, "Recurso no encontrado en servicio de inventario");
+            return new ResponseStatusException(HttpStatus.NOT_FOUND, "Recurso no encontrado al " + operacion);
         }
         if (status == 400 || status == 409) {
             String body = e.contentUTF8();
@@ -322,11 +363,11 @@ public class VentaService {
                     return new ResponseStatusException(HttpStatus.BAD_REQUEST, matcher.group(1));
                 }
             }
-            return new ResponseStatusException(HttpStatus.BAD_REQUEST, "Error en servicio de inventario: " + e.getMessage());
+            return new ResponseStatusException(HttpStatus.BAD_REQUEST, "Error al " + operacion + ": " + e.getMessage());
         }
         if (status == 401 || status == 403) {
-            return new ResponseStatusException(HttpStatus.BAD_REQUEST, "El servicio de inventario rechazó la autorización del usuario actual");
+            return new ResponseStatusException(HttpStatus.BAD_REQUEST, "El servicio remoto rechazó la autorización del usuario actual al " + operacion);
         }
-        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "El servicio de inventario no está disponible para " + operacion + ": " + e.getMessage());
+        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Servicio externo no disponible para " + operacion + ": " + e.getMessage());
     }
 }

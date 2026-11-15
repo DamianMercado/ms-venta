@@ -1,5 +1,6 @@
 package org.gestionpastelera.ms_venta.security;
 
+import io.jsonwebtoken.Claims;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -14,6 +15,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 
 @Component
@@ -37,25 +39,30 @@ public class JwtFilter extends OncePerRequestFilter {
 
         final String token = authHeader.substring(7);
         try {
-            if (jwtUtil.isTokenValid(token) && SecurityContextHolder.getContext().getAuthentication() == null) {
-                final String rut = jwtUtil.extractRut(token);
-                final String rol = jwtUtil.extractRol(token);
+            if (SecurityContextHolder.getContext().getAuthentication() == null) {
+                final Claims claims = jwtUtil.extractAllClaims(token);
+                final String rut = jwtUtil.extractRutFromClaims(claims);
+                final Date expiration = claims.getExpiration();
 
-                List<SimpleGrantedAuthority> authorities = Collections.emptyList();
-                if (rol != null && !rol.isBlank()) {
-                    authorities = List.of(new SimpleGrantedAuthority("ROLE_" + rol));
+                if (rut != null && !rut.isBlank() && expiration != null && expiration.after(new Date())) {
+                    final String rol = jwtUtil.extractRolFromClaims(claims);
+
+                    List<SimpleGrantedAuthority> authorities = Collections.emptyList();
+                    if (rol != null && !rol.isBlank()) {
+                        authorities = List.of(new SimpleGrantedAuthority("ROLE_" + rol));
+                    }
+
+                    UsernamePasswordAuthenticationToken authToken = new UsernamePasswordAuthenticationToken(
+                            rut,
+                            null,
+                            authorities
+                    );
+                    authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+                    SecurityContextHolder.getContext().setAuthentication(authToken);
                 }
-
-                UsernamePasswordAuthenticationToken authToken = new UsernamePasswordAuthenticationToken(
-                        rut,
-                        null,
-                        authorities
-                );
-                authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
-                SecurityContextHolder.getContext().setAuthentication(authToken);
             }
         } catch (Exception e) {
-            // Continúa la cadena sin autenticar si el token es inválido o expiró
+            // Token inválido o expirado
         }
 
         filterChain.doFilter(request, response);

@@ -25,3 +25,4 @@ CREATE TABLE detalle_venta (
 );
 
 CREATE INDEX idx_detalle_venta_venta_id ON detalle_venta (venta_id);
+CREATE INDEX idx_detalle_venta_codigo_pastel ON detalle_venta (codigo_pastel);
