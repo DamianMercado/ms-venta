@@ -4,8 +4,11 @@ import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
+import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import javax.crypto.SecretKey;
 import java.math.BigInteger;
@@ -21,16 +24,17 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 @Component
 public class JwtUtil {
 
-    private static final Pattern JSON_OBJECT_PATTERN = Pattern.compile("\\{([^{}]+)\\}");
+    private static final String LEAKED_DEFAULT_SECRET = "404E635266556A586E3272357538782F413F4428472B4B6250645367566B5970";
+    private static final long JWKS_TTL_MILLIS = Duration.ofHours(1).toMillis();
+    private static final long JWKS_MIN_REFRESH_MILLIS = Duration.ofSeconds(60).toMillis();
 
     @Value("${jwt.secret}")
     private String secretKey;
@@ -44,11 +48,27 @@ public class JwtUtil {
     @Value("${aws.cognito.issuer-uri:}")
     private String cognitoIssuerUri;
 
+    @Value("${aws.cognito.client-id:}")
+    private String cognitoClientId;
+
     private volatile SecretKey cachedSigningKey;
     private final Map<String, PublicKey> jwksCache = new ConcurrentHashMap<>();
+    private volatile long lastJwksFetchAt = 0L;
+    private final Object jwksLock = new Object();
+    private final JsonMapper jsonMapper = JsonMapper.builder().build();
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .build();
+
+    @PostConstruct
+    void validateSecret() {
+        if (secretKey == null || secretKey.isBlank()
+                || secretKey.getBytes(StandardCharsets.UTF_8).length < 32
+                || LEAKED_DEFAULT_SECRET.equals(secretKey.trim())
+                || secretKey.contains("CAMBIAR_")) {
+            throw new IllegalStateException("JWT_SECRET inválido o inseguro: debe definirse con al menos 32 bytes y sin valores por defecto");
+        }
+    }
 
     private SecretKey getSigningKey() {
         SecretKey key = this.cachedSigningKey;
@@ -66,33 +86,39 @@ public class JwtUtil {
     }
 
     public Claims extractAllClaims(String token) {
+        if (token == null || token.isBlank()) {
+            throw new JwtException("Token JWT vacío");
+        }
         String[] parts = token.split("\\.");
-        if (parts.length < 2) {
+        if (parts.length != 3) {
             throw new JwtException("Formato de token JWT inválido");
         }
 
-        String headerJson;
+        String alg;
+        String kid;
         try {
-            headerJson = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8);
-        } catch (IllegalArgumentException e) {
-            throw new JwtException("Encabezado JWT inválido", e);
+            byte[] headerBytes = Base64.getUrlDecoder().decode(parts[0]);
+            JsonNode headerNode = jsonMapper.readTree(headerBytes);
+            alg = headerNode.path("alg").asString("");
+            kid = headerNode.path("kid").asString("");
+        } catch (Exception e) {
+            throw new JwtException("No se pudo procesar el encabezado del token JWT", e);
         }
 
-        String alg = extractJsonField(headerJson, "alg");
-        String kid = extractJsonField(headerJson, "kid");
-
-        if ("RS256".equalsIgnoreCase(alg) && kid != null && !kid.isBlank()) {
+        if ("RS256".equalsIgnoreCase(alg) && !kid.isBlank()) {
             String issuer = resolveCognitoIssuer();
-            if (issuer == null || issuer.isBlank()) {
-                throw new JwtException("Token RS256 recibido pero AWS Cognito no está configurado");
+            if (issuer.isBlank()) {
+                throw new JwtException("AWS Cognito no está configurado para validar tokens RS256");
             }
-            PublicKey publicKey = getCognitoPublicKey(kid, issuer);
-            return Jwts.parser()
+            PublicKey publicKey = getCognitoPublicKey(issuer, kid);
+            Claims claims = Jwts.parser()
                     .verifyWith(publicKey)
                     .requireIssuer(issuer)
                     .build()
                     .parseSignedClaims(token)
                     .getPayload();
+            validateCognitoClaims(claims);
+            return claims;
         }
 
         return Jwts.parser()
@@ -100,6 +126,27 @@ public class JwtUtil {
                 .build()
                 .parseSignedClaims(token)
                 .getPayload();
+    }
+
+    private void validateCognitoClaims(Claims claims) {
+        String tokenUse = claims.get("token_use", String.class);
+        if (tokenUse != null && !"id".equals(tokenUse) && !"access".equals(tokenUse)) {
+            throw new JwtException("token_use inválido en token de Cognito");
+        }
+        if (cognitoClientId != null && !cognitoClientId.isBlank()) {
+            String expectedClientId = cognitoClientId.trim();
+            if ("access".equals(tokenUse)) {
+                String clientIdClaim = claims.get("client_id", String.class);
+                if (!expectedClientId.equals(clientIdClaim)) {
+                    throw new JwtException("client_id inválido en token de acceso Cognito");
+                }
+            } else {
+                Collection<String> audiences = claims.getAudience();
+                if (audiences == null || !audiences.contains(expectedClientId)) {
+                    throw new JwtException("Audience inválida en token ID de Cognito");
+                }
+            }
+        }
     }
 
     private String resolveCognitoIssuer() {
@@ -110,25 +157,37 @@ public class JwtUtil {
             String region = (cognitoRegion != null && !cognitoRegion.isBlank()) ? cognitoRegion.trim() : "us-east-1";
             return "https://cognito-idp." + region + ".amazonaws.com/" + cognitoUserPoolId.trim();
         }
-        return null;
+        return "";
     }
 
-    private PublicKey getCognitoPublicKey(String kid, String issuer) {
-        PublicKey cachedKey = jwksCache.get(kid);
-        if (cachedKey != null) {
-            return cachedKey;
+    private PublicKey getCognitoPublicKey(String issuer, String kid) {
+        long now = System.currentTimeMillis();
+        PublicKey cached = jwksCache.get(kid);
+        if (cached != null && (now - lastJwksFetchAt) < JWKS_TTL_MILLIS) {
+            return cached;
         }
-        fetchAndCacheJwks(issuer);
-        PublicKey key = jwksCache.get(kid);
-        if (key == null) {
-            throw new JwtException("No se encontró clave pública JWKS para el kid: " + kid);
+
+        synchronized (jwksLock) {
+            long syncNow = System.currentTimeMillis();
+            PublicKey rechecked = jwksCache.get(kid);
+            if (rechecked != null && (syncNow - lastJwksFetchAt) < JWKS_TTL_MILLIS) {
+                return rechecked;
+            }
+            if (rechecked == null && (syncNow - lastJwksFetchAt) < JWKS_MIN_REFRESH_MILLIS) {
+                throw new JwtException("Clave pública con kid=" + kid + " no encontrada en JWKS de Cognito");
+            }
+            refreshJwksCache(issuer);
+            PublicKey resolved = jwksCache.get(kid);
+            if (resolved == null) {
+                throw new JwtException("Clave pública con kid=" + kid + " no encontrada en JWKS de Cognito");
+            }
+            return resolved;
         }
-        return key;
     }
 
-    private void fetchAndCacheJwks(String issuer) {
-        String jwksUrl = issuer + "/.well-known/jwks.json";
+    private void refreshJwksCache(String issuer) {
         try {
+            String jwksUrl = issuer + "/.well-known/jwks.json";
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(jwksUrl))
                     .timeout(Duration.ofSeconds(5))
@@ -136,42 +195,39 @@ public class JwtUtil {
                     .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
-                throw new JwtException("Error al obtener JWKS desde Cognito (HTTP " + response.statusCode() + ")");
+                throw new JwtException("No se pudo obtener JWKS de AWS Cognito (HTTP " + response.statusCode() + ")");
             }
-            parseAndCacheJwks(response.body());
+
+            JsonNode root = jsonMapper.readTree(response.body());
+            JsonNode keys = root.path("keys");
+            if (!keys.isArray()) {
+                throw new JwtException("Formato JWKS inválido desde AWS Cognito");
+            }
+
+            Map<String, PublicKey> freshKeys = new HashMap<>();
+            KeyFactory keyFactory = KeyFactory.getInstance("RSA");
+            for (JsonNode keyNode : keys) {
+                String kty = keyNode.path("kty").asString("");
+                String keyKid = keyNode.path("kid").asString("");
+                String nStr = keyNode.path("n").asString("");
+                String eStr = keyNode.path("e").asString("");
+                if (("".equals(kty) || "RSA".equalsIgnoreCase(kty))
+                        && !keyKid.isBlank() && !nStr.isBlank() && !eStr.isBlank()) {
+                    byte[] nBytes = Base64.getUrlDecoder().decode(nStr);
+                    byte[] eBytes = Base64.getUrlDecoder().decode(eStr);
+                    RSAPublicKeySpec spec = new RSAPublicKeySpec(new BigInteger(1, nBytes), new BigInteger(1, eBytes));
+                    freshKeys.put(keyKid, keyFactory.generatePublic(spec));
+                }
+            }
+
+            jwksCache.clear();
+            jwksCache.putAll(freshKeys);
+            lastJwksFetchAt = System.currentTimeMillis();
         } catch (JwtException e) {
             throw e;
         } catch (Exception e) {
-            throw new JwtException("Error al descargar o procesar JWKS de Cognito: " + e.getMessage(), e);
+            throw new JwtException("Error al obtener clave pública JWKS de Cognito: " + e.getMessage(), e);
         }
-    }
-
-    private void parseAndCacheJwks(String jwksJson) throws Exception {
-        Matcher objectMatcher = JSON_OBJECT_PATTERN.matcher(jwksJson);
-        KeyFactory keyFactory = KeyFactory.getInstance("RSA");
-        while (objectMatcher.find()) {
-            String obj = objectMatcher.group(1);
-            String kty = extractJsonField(obj, "kty");
-            String keyKid = extractJsonField(obj, "kid");
-            String n = extractJsonField(obj, "n");
-            String e = extractJsonField(obj, "e");
-            if ((kty == null || "RSA".equalsIgnoreCase(kty)) && keyKid != null && n != null && e != null) {
-                byte[] nBytes = Base64.getUrlDecoder().decode(n);
-                byte[] eBytes = Base64.getUrlDecoder().decode(e);
-                RSAPublicKeySpec spec = new RSAPublicKeySpec(
-                        new BigInteger(1, nBytes),
-                        new BigInteger(1, eBytes)
-                );
-                PublicKey publicKey = keyFactory.generatePublic(spec);
-                jwksCache.put(keyKid, publicKey);
-            }
-        }
-    }
-
-    private String extractJsonField(String json, String fieldName) {
-        Pattern pattern = Pattern.compile("\"" + Pattern.quote(fieldName) + "\"\\s*:\\s*\"([^\"]+)\"");
-        Matcher matcher = pattern.matcher(json);
-        return matcher.find() ? matcher.group(1) : null;
     }
 
     public String extractRutFromClaims(Claims claims) {
@@ -193,27 +249,30 @@ public class JwtUtil {
         if (claims == null) {
             return null;
         }
-        String customRol = claims.get("custom:rol", String.class);
-        if (customRol != null && !customRol.isBlank()) {
-            return stripRolePrefix(customRol.trim());
-        }
-        String rol = claims.get("rol", String.class);
-        if (rol != null && !rol.isBlank()) {
-            return stripRolePrefix(rol.trim());
+        String[] roleKeys = {"custom:rol", "rol"};
+        for (String key : roleKeys) {
+            Object val = claims.get(key);
+            if (val instanceof String str && !str.isBlank()) {
+                return normalizeRol(str);
+            }
         }
         Object groupsObj = claims.get("cognito:groups");
         if (groupsObj instanceof Collection<?> groups && !groups.isEmpty()) {
             for (Object group : groups) {
                 if (group != null && !group.toString().isBlank()) {
-                    return stripRolePrefix(group.toString().trim());
+                    return normalizeRol(group.toString());
                 }
             }
         }
         return null;
     }
 
-    private String stripRolePrefix(String rol) {
-        return rol.startsWith("ROLE_") ? rol.substring(5) : rol;
+    private String normalizeRol(String rawRol) {
+        String clean = rawRol.trim();
+        if (clean.toUpperCase().startsWith("ROLE_")) {
+            clean = clean.substring(5);
+        }
+        return clean.toUpperCase();
     }
 
     public <T> T extractClaim(String token, Function<Claims, T> claimsResolver) {
@@ -229,13 +288,15 @@ public class JwtUtil {
         return extractClaim(token, this::extractRolFromClaims);
     }
 
+    public boolean isTokenValid(Claims claims) {
+        return claims != null && claims.getExpiration() != null && claims.getExpiration().after(new Date());
+    }
+
     public boolean isTokenValid(String token) {
         try {
             Claims claims = extractAllClaims(token);
             String rut = extractRutFromClaims(claims);
-            return rut != null && !rut.isBlank()
-                    && claims.getExpiration() != null
-                    && claims.getExpiration().after(new Date());
+            return rut != null && !rut.isBlank() && isTokenValid(claims);
         } catch (JwtException | IllegalArgumentException e) {
             return false;
         }

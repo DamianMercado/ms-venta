@@ -9,11 +9,8 @@ RUN mvn dependency:go-offline -B
 COPY src ./src
 RUN mvn clean package -DskipTests
 
-# Etapa de ejecución
+# Etapa de ejecución (EC2 / Docker)
 FROM eclipse-temurin:17-jre-alpine
-
-# Adaptador AWS Lambda
-COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
 
 WORKDIR /app
 
@@ -26,9 +23,6 @@ EXPOSE 8083
 
 ENV SERVER_PORT=8083 \
     PORT=8083 \
-    AWS_LWA_PORT=8083 \
-    AWS_LWA_READINESS_CHECK_PATH=/actuator/health \
-    AWS_LWA_ASYNC_INIT=true \
     JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \

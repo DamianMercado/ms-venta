@@ -15,6 +15,7 @@ import org.gestionpastelera.ms_venta.dto.response.RankingPastelResponse;
 import org.gestionpastelera.ms_venta.dto.response.ResumenVentasResponse;
 import org.gestionpastelera.ms_venta.dto.response.VentaResponse;
 import org.gestionpastelera.ms_venta.enums.EstadoVenta;
+import org.gestionpastelera.ms_venta.event.SqsEventPublisher;
 import org.gestionpastelera.ms_venta.mapper.VentaMapper;
 import org.gestionpastelera.ms_venta.model.DetalleVenta;
 import org.gestionpastelera.ms_venta.model.Venta;
@@ -45,6 +46,7 @@ public class VentaService {
     private final InventarioClient inventarioClient;
     private final CatalogoClient catalogoClient;
     private final TransactionTemplate transactionTemplate;
+    private final SqsEventPublisher sqsEventPublisher;
 
     private static final Pattern MESSAGE_PATTERN = Pattern.compile("\"message\"\\s*:\\s*\"([^\"]*)\"");
 
@@ -68,7 +70,7 @@ public class VentaService {
 
     @Transactional(readOnly = true)
     public List<VentaResponse> obtenerVentasPorCliente(String clienteRut) {
-        List<Venta> ventas = ventaRepository.findByClienteRutOrderByFechaVentaDesc(clienteRut);
+        List<Venta> ventas = ventaRepository.findByClienteRutOrderByFechaVentaDesc(clienteRut.trim().toUpperCase());
         return ventaMapper.toResponseList(ventas);
     }
 
@@ -79,20 +81,27 @@ public class VentaService {
             cantidadesPorCodigo.merge(item.getCodigoPastel().trim(), item.getCantidad(), Integer::sum);
         }
 
-        // Validar productos en ms-catalogo
-        Map<String, PastelClientResponse> pastelesPorCodigo = new LinkedHashMap<>();
-        for (String codigo : cantidadesPorCodigo.keySet()) {
-            PastelClientResponse pastel;
-            try {
-                pastel = catalogoClient.obtenerPorCodigo(codigo);
-            } catch (FeignException e) {
-                if (e.status() == 404) {
-                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
-                            "El producto con código '" + codigo + "' no existe en el catálogo");
-                }
-                throw translateFeignException(e, "consultar catálogo para producto '" + codigo + "'");
-            }
+        List<String> codigos = new ArrayList<>(cantidadesPorCodigo.keySet());
 
+        // Validar productos en ms-catalogo en una única llamada bulk (sin N+1 HTTP)
+        List<PastelClientResponse> pastelesCatalogo;
+        try {
+            pastelesCatalogo = catalogoClient.obtenerPorCodigosBulk(codigos);
+        } catch (FeignException e) {
+            throw translateFeignException(e, "consultar catálogo de productos");
+        }
+
+        Map<String, PastelClientResponse> pastelesPorCodigo = new LinkedHashMap<>();
+        if (pastelesCatalogo != null) {
+            for (PastelClientResponse pastel : pastelesCatalogo) {
+                if (pastel != null && pastel.getCodigoPastel() != null) {
+                    pastelesPorCodigo.put(pastel.getCodigoPastel(), pastel);
+                }
+            }
+        }
+
+        for (String codigo : codigos) {
+            PastelClientResponse pastel = pastelesPorCodigo.get(codigo);
             if (pastel == null) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                         "El producto con código '" + codigo + "' no existe en el catálogo");
@@ -101,10 +110,7 @@ public class VentaService {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                         "El producto '" + codigo + "' no se encuentra activo para la venta");
             }
-            pastelesPorCodigo.put(codigo, pastel);
         }
-
-        List<String> codigos = new ArrayList<>(cantidadesPorCodigo.keySet());
 
         // Consultar stock en ms-inventario
         Map<String, Integer> stockMap;
@@ -152,11 +158,11 @@ public class VentaService {
 
         final BigDecimal totalCalculado = totalVenta;
 
-        // Guardar venta y descontar stock
-        return transactionTemplate.execute(status -> {
+        // TX1: Guardar venta en BD y liberar conexión Hikari antes de invocar ms-inventario
+        VentaResponse ventaResponse = transactionTemplate.execute(status -> {
             Venta venta = Venta.builder()
                     .fechaVenta(LocalDateTime.now())
-                    .clienteRut(request.getClienteRut().trim())
+                    .clienteRut(request.getClienteRut().trim().toUpperCase())
                     .clienteNombre(request.getClienteNombre().trim())
                     .vendedorRut(vendedorRut)
                     .totalVenta(totalCalculado)
@@ -169,29 +175,72 @@ public class VentaService {
             }
 
             Venta ventaGuardada = ventaRepository.save(venta);
-
-            List<ItemStockClientRequest> itemsParaDescontar = new ArrayList<>();
-            for (Map.Entry<String, Integer> entry : cantidadesPorCodigo.entrySet()) {
-                itemsParaDescontar.add(ItemStockClientRequest.builder()
-                        .codigoPastel(entry.getKey())
-                        .cantidad(entry.getValue())
-                        .build());
-            }
-
-            MovimientoStockBulkClientRequest movimientoReq = MovimientoStockBulkClientRequest.builder()
-                    .motivo("VENTA #" + ventaGuardada.getId())
-                    .items(itemsParaDescontar)
-                    .build();
-
-            try {
-                inventarioClient.descontarStockBulk(movimientoReq);
-            } catch (FeignException e) {
-                throw translateFeignException(e, "descontar stock");
-            }
-
-            log.info("Venta #{} registrada exitosamente por vendedor {}", ventaGuardada.getId(), vendedorRut);
             return ventaMapper.toResponse(ventaGuardada);
         });
+
+        if (ventaResponse == null) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo registrar la venta");
+        }
+
+        // Llamada HTTP fuera de la transacción JPA con compensación explícita si falla
+        List<ItemStockClientRequest> itemsParaDescontar = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : cantidadesPorCodigo.entrySet()) {
+            itemsParaDescontar.add(ItemStockClientRequest.builder()
+                    .codigoPastel(entry.getKey())
+                    .cantidad(entry.getValue())
+                    .build());
+        }
+
+        MovimientoStockBulkClientRequest movimientoReq = MovimientoStockBulkClientRequest.builder()
+                .motivo("VENTA #" + ventaResponse.getId())
+                .items(itemsParaDescontar)
+                .build();
+
+        try {
+            inventarioClient.descontarStockBulk(movimientoReq);
+        } catch (FeignException e) {
+            compensarVentaFallida(ventaResponse.getId());
+            throw translateFeignException(e, "descontar stock");
+        } catch (RuntimeException e) {
+            compensarVentaFallida(ventaResponse.getId());
+            throw e;
+        }
+
+        log.info("Venta #{} registrada exitosamente por {}", ventaResponse.getId(), vendedorRut);
+
+        List<Map<String, Object>> itemsResumen = new ArrayList<>();
+        for (DetalleVenta det : detalles) {
+            Map<String, Object> itemMap = new LinkedHashMap<>();
+            itemMap.put("codigoPastel", det.getCodigoPastel());
+            itemMap.put("nombrePastel", det.getNombrePastel());
+            itemMap.put("cantidad", det.getCantidad());
+            itemMap.put("precioUnitario", det.getPrecioUnitario());
+            itemMap.put("subtotal", det.getSubtotal());
+            itemsResumen.add(itemMap);
+        }
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("ventaId", ventaResponse.getId());
+        payload.put("clienteRut", ventaResponse.getClienteRut());
+        payload.put("clienteNombre", ventaResponse.getClienteNombre());
+        payload.put("vendedorRut", vendedorRut);
+        payload.put("totalVenta", ventaResponse.getTotalVenta());
+        payload.put("estadoVenta", ventaResponse.getEstadoVenta() != null ? ventaResponse.getEstadoVenta().name() : EstadoVenta.PENDIENTE_PAGO.name());
+        payload.put("fechaVenta", ventaResponse.getFechaVenta() != null ? ventaResponse.getFechaVenta().toString() : LocalDateTime.now().toString());
+        payload.put("cantidadItems", itemsResumen.size());
+        payload.put("items", itemsResumen);
+        sqsEventPublisher.publicarEvento("VENTA_CREADA", payload);
+
+        return ventaResponse;
+    }
+
+    private void compensarVentaFallida(Long ventaId) {
+        try {
+            transactionTemplate.executeWithoutResult(status -> ventaRepository.deleteById(ventaId));
+            log.warn("Compensación ejecutada: venta #{} eliminada tras fallo al descontar stock", ventaId);
+        } catch (Exception ex) {
+            log.error("Error al compensar venta #{}: {}", ventaId, ex.getMessage(), ex);
+        }
     }
 
     @Transactional
@@ -260,6 +309,14 @@ public class VentaService {
         venta.setEstadoVenta(EstadoVenta.ANULADA);
         Venta ventaAnulada = ventaRepository.save(venta);
         log.info("Venta #{} anulada con éxito y stock reintegrado en bodega", id);
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("ventaId", ventaAnulada.getId());
+        payload.put("clienteRut", ventaAnulada.getClienteRut());
+        payload.put("clienteNombre", ventaAnulada.getClienteNombre());
+        payload.put("totalVenta", ventaAnulada.getTotalVenta());
+        payload.put("itemsReintegrados", cantidadesPorCodigo);
+        sqsEventPublisher.publicarEvento("VENTA_ANULADA", payload);
 
         return ventaMapper.toResponse(ventaAnulada);
     }
