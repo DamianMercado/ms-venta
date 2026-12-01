@@ -15,7 +15,6 @@ import org.gestionpastelera.ms_venta.dto.response.RankingPastelResponse;
 import org.gestionpastelera.ms_venta.dto.response.ResumenVentasResponse;
 import org.gestionpastelera.ms_venta.dto.response.VentaResponse;
 import org.gestionpastelera.ms_venta.enums.EstadoVenta;
-import org.gestionpastelera.ms_venta.event.SqsEventPublisher;
 import org.gestionpastelera.ms_venta.mapper.VentaMapper;
 import org.gestionpastelera.ms_venta.model.DetalleVenta;
 import org.gestionpastelera.ms_venta.model.Venta;
@@ -46,7 +45,6 @@ public class VentaService {
     private final InventarioClient inventarioClient;
     private final CatalogoClient catalogoClient;
     private final TransactionTemplate transactionTemplate;
-    private final SqsEventPublisher sqsEventPublisher;
 
     private static final Pattern MESSAGE_PATTERN = Pattern.compile("\"message\"\\s*:\\s*\"([^\"]*)\"");
 
@@ -208,29 +206,6 @@ public class VentaService {
 
         log.info("Venta #{} registrada exitosamente por {}", ventaResponse.getId(), vendedorRut);
 
-        List<Map<String, Object>> itemsResumen = new ArrayList<>();
-        for (DetalleVenta det : detalles) {
-            Map<String, Object> itemMap = new LinkedHashMap<>();
-            itemMap.put("codigoPastel", det.getCodigoPastel());
-            itemMap.put("nombrePastel", det.getNombrePastel());
-            itemMap.put("cantidad", det.getCantidad());
-            itemMap.put("precioUnitario", det.getPrecioUnitario());
-            itemMap.put("subtotal", det.getSubtotal());
-            itemsResumen.add(itemMap);
-        }
-
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("ventaId", ventaResponse.getId());
-        payload.put("clienteRut", ventaResponse.getClienteRut());
-        payload.put("clienteNombre", ventaResponse.getClienteNombre());
-        payload.put("vendedorRut", vendedorRut);
-        payload.put("totalVenta", ventaResponse.getTotalVenta());
-        payload.put("estadoVenta", ventaResponse.getEstadoVenta() != null ? ventaResponse.getEstadoVenta().name() : EstadoVenta.PENDIENTE_PAGO.name());
-        payload.put("fechaVenta", ventaResponse.getFechaVenta() != null ? ventaResponse.getFechaVenta().toString() : LocalDateTime.now().toString());
-        payload.put("cantidadItems", itemsResumen.size());
-        payload.put("items", itemsResumen);
-        sqsEventPublisher.publicarEvento("VENTA_CREADA", payload);
-
         return ventaResponse;
     }
 
@@ -309,14 +284,6 @@ public class VentaService {
         venta.setEstadoVenta(EstadoVenta.ANULADA);
         Venta ventaAnulada = ventaRepository.save(venta);
         log.info("Venta #{} anulada con éxito y stock reintegrado en bodega", id);
-
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("ventaId", ventaAnulada.getId());
-        payload.put("clienteRut", ventaAnulada.getClienteRut());
-        payload.put("clienteNombre", ventaAnulada.getClienteNombre());
-        payload.put("totalVenta", ventaAnulada.getTotalVenta());
-        payload.put("itemsReintegrados", cantidadesPorCodigo);
-        sqsEventPublisher.publicarEvento("VENTA_ANULADA", payload);
 
         return ventaMapper.toResponse(ventaAnulada);
     }

@@ -9,7 +9,6 @@ import org.gestionpastelera.ms_venta.dto.request.DetalleVentaRequest;
 import org.gestionpastelera.ms_venta.dto.request.VentaRequest;
 import org.gestionpastelera.ms_venta.dto.response.VentaResponse;
 import org.gestionpastelera.ms_venta.enums.EstadoVenta;
-import org.gestionpastelera.ms_venta.event.SqsEventPublisher;
 import org.gestionpastelera.ms_venta.mapper.VentaMapper;
 import org.gestionpastelera.ms_venta.model.Venta;
 import org.gestionpastelera.ms_venta.repository.VentaRepository;
@@ -47,14 +46,12 @@ class VentaServiceCompensationTest {
     private CatalogoClient catalogoClient;
     @Mock
     private TransactionTemplate transactionTemplate;
-    @Mock
-    private SqsEventPublisher sqsEventPublisher;
 
     private VentaService ventaService;
 
     @BeforeEach
     void setUp() {
-        ventaService = new VentaService(ventaRepository, ventaMapper, inventarioClient, catalogoClient, transactionTemplate, sqsEventPublisher);
+        ventaService = new VentaService(ventaRepository, ventaMapper, inventarioClient, catalogoClient, transactionTemplate);
     }
 
     @Test
@@ -106,6 +103,5 @@ class VentaServiceCompensationTest {
         verify(catalogoClient, times(1)).obtenerPorCodigosBulk(List.of("PAS-001"));
         verify(catalogoClient, never()).obtenerPorCodigo(any());
         verify(ventaRepository, times(1)).deleteById(77L);
-        verifyNoInteractions(sqsEventPublisher);
     }
 }
